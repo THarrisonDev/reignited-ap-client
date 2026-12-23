@@ -12,6 +12,13 @@
 -- the Guide Book's own travel lists the hubs; the book's jump is the game's
 -- feature (do level jump -> begin level load), not something this mod drives.
 --
+-- Slot data: games.<game>.level_keys, games.<game>.level_homeworlds, and the
+-- fast-travel switch `guidebook_fast_travel` (0/1), read from
+-- games.<game>.options first, then the shared options table. A seed without the
+-- key is legacy (before the option existed) and keeps the old rule: enabled when
+-- keys exist or open_world is on. An explicit 0 disables key visits; Open World
+-- still implies fast travel, matching the world and simulator.
+--
 -- The write is the gamestate's own `set level visited`, the call `complete
 -- level load` makes (it is not `save progression`, which stays banned). Every
 -- write is read back on the game thread, so a refused write is retried after
@@ -60,6 +67,7 @@ local function new(cfg)
     --- Mark path visited for region and read it back. Returns false while the
     --- game has not recorded the visit, so the runner backs off and retries.
     local function run_job(gs, region, path)
+        if not enabled then return true end
         if not U.valid(gs) then return false end
         gs["set level visited"](path)
         if read_visited(gs, path) then
@@ -169,21 +177,41 @@ local function new(cfg)
         return keys, string_map(gamedata.level_homeworlds, {})
     end
 
+    --- Read the fast-travel option: per-game options first, then shared
+    --- options; nil when the seed predates the key (legacy fallback).
+    local function read_fast_travel(sd, gopts)
+        if gopts.guidebook_fast_travel ~= nil then
+            return O.flag(gopts.guidebook_fast_travel, "guidebook_fast_travel", log)
+        end
+        local sopts = sd and type(sd.options) == "table" and sd.options or {}
+        if sopts.guidebook_fast_travel ~= nil then
+            return O.flag(sopts.guidebook_fast_travel, "guidebook_fast_travel", log)
+        end
+        return nil
+    end
+
     --- Read this game's level keys from slot data and reset per-session state.
     function M.configure(sd)
         key_to_region, region_homeworld = read_level_data(sd)
         key_count = 0
         for _ in pairs(key_to_region) do key_count = key_count + 1 end
-        local open_world = O.flag(O.game_options(sd, cfg.game).open_world, "open_world", log)
+        local gopts = O.game_options(sd, cfg.game)
+        local open_world = O.flag(gopts.open_world, "open_world", log)
+        local fast_travel = read_fast_travel(sd, gopts)
+        if fast_travel == nil then
+            fast_travel = key_count > 0
+        end
+        fast_travel = fast_travel or open_world
         held, pending, listed, retries, warned = {}, {}, {}, {}, {}
-        if open_world then queue_homeworlds() end
-        enabled = can_write and (key_count > 0 or open_world)
-        log.info(string.format("configured%s: enabled=%s keys=%d open_world=%s",
-            cfg.label, tostring(enabled), key_count, tostring(open_world)))
+        if fast_travel and open_world then queue_homeworlds() end
+        enabled = can_write and fast_travel
+        log.info(string.format("configured%s: enabled=%s keys=%d open_world=%s fast_travel=%s",
+            cfg.label, tostring(enabled), key_count, tostring(open_world), tostring(fast_travel)))
     end
 
     --- Mark a received level key item as held and queue its level's visit.
     function M.note_item(name, index)
+        if not enabled then return end
         if type(name) ~= "string" then return end
         local region = key_to_region[name]
         if region == nil then return end

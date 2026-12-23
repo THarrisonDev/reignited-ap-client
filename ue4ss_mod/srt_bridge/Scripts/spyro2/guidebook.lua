@@ -5,7 +5,8 @@
 -- guidebook (Spyro 2): mark a received level key's level visited, so it appears
 -- in the in-game Guide Book before it has been entered, via the shared
 -- guidebook_core.lua. Slot data: sd.games.spyro2.level_keys (region -> key item
--- name).
+-- name), sd.games.spyro2.options.guidebook_fast_travel (else shared
+-- sd.options.guidebook_fast_travel; absent = legacy enabled on keys/Open World).
 --
 -- API (main.lua): init{log, regions}, configure(slot_data), note_item(name, index),
 -- tick(world), status().

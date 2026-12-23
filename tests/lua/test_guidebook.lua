@@ -54,6 +54,7 @@ end })
 
 local SD = {
     included_games = { "spyro1", "spyro2" },
+    options = { guidebook_fast_travel = 1 },
     games = {
         spyro1 = { level_keys = { ["Stone Hill"] = STONE_KEY, ["Dark Hollow"] = HOLLOW_KEY } },
         spyro2 = { level_keys = { ["Glimmer"] = GLIMMER_KEY } },
@@ -61,10 +62,12 @@ local SD = {
 }
 -- a key whose region is in the slot data but in no level path table
 local MISSING_SD = {
+    options = { guidebook_fast_travel = 1 },
     games = { spyro1 = { level_keys = { ["Nowhere"] = "Spyro 1: Nowhere Key" } } },
 }
 -- the same keys with the slot's level -> homeworld map (both hubs are Artisans)
 local HUB_SD = {
+    options = { guidebook_fast_travel = 1 },
     games = { spyro1 = {
         level_keys = { ["Stone Hill"] = STONE_KEY, ["Dark Hollow"] = HOLLOW_KEY },
         level_homeworlds = { ["Stone Hill"] = "Artisans", ["Dark Hollow"] = "Artisans" },
@@ -72,6 +75,7 @@ local HUB_SD = {
 }
 -- a key whose mapped homeworld is in no level path table
 local NOWHERE_HUB_SD = {
+    options = { guidebook_fast_travel = 1 },
     games = { spyro1 = {
         level_keys = { ["Stone Hill"] = STONE_KEY },
         level_homeworlds = { ["Stone Hill"] = "Nowhere" },
@@ -121,7 +125,9 @@ end)
 
 test("open world queues every homeworld the region table knows", function()
     local G = fresh()
-    G.configure({ games = { spyro1 = { options = { open_world = 1 }, level_keys = {} } } })
+    G.configure({ games = { spyro1 = {
+        options = { open_world = 1, guidebook_fast_travel = 1 }, level_keys = {},
+    } } })
     settle(G)
     assert(world.visited[ARTISANS_PATH] == true, "homeworld not marked visited")
     assert(#calls_of("set") == 1, "expected one homeworld write, got " .. #calls_of("set"))
@@ -275,7 +281,7 @@ end)
 test("a key skips a homeworld an open-world configure already listed", function()
     local G = fresh()
     G.configure({ games = { spyro1 = {
-        options = { open_world = 1 },
+        options = { open_world = 1, guidebook_fast_travel = 1 },
         level_keys = { ["Stone Hill"] = STONE_KEY },
         level_homeworlds = { ["Stone Hill"] = "Artisans" },
     } } })
@@ -314,6 +320,128 @@ test("a homeworld with no level path warns once and drops its visit", function()
     assert(H.count_logged("no level path for homeworld Nowhere", true) == 1,
         "the homeworld no-path WARN repeated")
     assert(#calls_of("set") == 1, "the dropped homeworld was retried")
+end)
+
+test("a pre-option seed without guidebook_fast_travel keeps legacy behaviour", function()
+    local G = fresh()
+    G.configure({ games = { spyro1 = { level_keys = { ["Stone Hill"] = STONE_KEY } } } })
+    assert(G.status():find("enabled=true", 1, true), "legacy key seed disabled: " .. G.status())
+    G.note_item(STONE_KEY, 0)
+    settle(G)
+    assert(world.visited[STONE_PATH] == true, "legacy key seed did not mark Stone Hill")
+
+    G = fresh()
+    G.configure({ games = { spyro1 = { options = { open_world = 1 }, level_keys = {} } } })
+    assert(G.status():find("enabled=true", 1, true), "legacy open world disabled: " .. G.status())
+    settle(G)
+    assert(world.visited[ARTISANS_PATH] == true, "legacy open world did not mark homeworld")
+
+    G = fresh()
+    G.configure({ games = { spyro1 = { level_keys = {} } } })
+    assert(G.status():find("enabled=false", 1, true), "legacy empty seed enabled: " .. G.status())
+    settle(G)
+    assert(#world.calls == 0, "legacy empty seed wrote")
+end)
+
+test("explicit guidebook_fast_travel=0 disables the module", function()
+    local G = fresh()
+    local sd = {
+        games = { spyro1 = {
+            options = { guidebook_fast_travel = 0 },
+            level_keys = { ["Stone Hill"] = STONE_KEY, ["Dark Hollow"] = HOLLOW_KEY },
+            level_homeworlds = { ["Stone Hill"] = "Artisans" },
+        } },
+    }
+    G.configure(sd)
+    assert(H.logged("fast_travel=false", true), "configure log missing fast_travel=false")
+    assert(G.status():find("enabled=false", 1, true), "status: " .. G.status())
+    G.note_item(STONE_KEY, 0)
+    settle(G)
+    assert(#world.calls == 0, "explicit off wrote a visit")
+    local s = G.status()
+    assert(s:find("keys=0/2", 1, true) and s:find("listed=0", 1, true) and s:find("pending=0", 1, true),
+        "note_item queued work while disabled: " .. s)
+
+    G = fresh()
+    G.configure(HUB_SD)
+    G.note_item(STONE_KEY, 0)
+    G.configure({
+        games = { spyro1 = {
+            options = { guidebook_fast_travel = 0 },
+            level_keys = { ["Stone Hill"] = STONE_KEY },
+        } },
+    })
+    settle(G)
+    assert(#world.calls == 0, "queued visit survived reconfiguring to off")
+end)
+
+test("open_world implies fast travel even with guidebook_fast_travel=0", function()
+    local G = fresh()
+    G.configure({ games = { spyro1 = {
+        options = { open_world = 1, guidebook_fast_travel = 0 },
+        level_keys = {},
+    } } })
+    assert(G.status():find("enabled=true", 1, true), "status: " .. G.status())
+    assert(H.logged("open_world=true fast_travel=true", true), "configure reason missing from log")
+    settle(G)
+    assert(world.visited[ARTISANS_PATH] == true, "open world did not mark homeworld")
+end)
+
+test("per-game guidebook_fast_travel overrides the shared option", function()
+    local G = fresh()
+    G.configure({
+        options = { guidebook_fast_travel = 1 },
+        games = { spyro1 = {
+            options = { guidebook_fast_travel = 0 },
+            level_keys = { ["Stone Hill"] = STONE_KEY },
+        } },
+    })
+    assert(G.status():find("enabled=false", 1, true), "per-game 0 did not win: " .. G.status())
+    G.note_item(STONE_KEY, 0)
+    settle(G)
+    assert(#world.calls == 0, "per-game 0 still wrote")
+
+    G = fresh()
+    G.configure({
+        options = { guidebook_fast_travel = 0 },
+        games = { spyro1 = {
+            options = { guidebook_fast_travel = 1 },
+            level_keys = { ["Stone Hill"] = STONE_KEY },
+        } },
+    })
+    assert(G.status():find("enabled=true", 1, true), "per-game 1 did not win: " .. G.status())
+    G.note_item(STONE_KEY, 0)
+    settle(G)
+    assert(world.visited[STONE_PATH] == true, "per-game 1 did not mark Stone Hill")
+end)
+
+test("shared guidebook_fast_travel enables each game", function()
+    local G = fresh("spyro2.guidebook")
+    G.configure({
+        options = { guidebook_fast_travel = 1 },
+        games = { spyro2 = { level_keys = { ["Glimmer"] = GLIMMER_KEY } } },
+    })
+    assert(G.status():find("enabled=true", 1, true), "status: " .. G.status())
+    G.note_item(GLIMMER_KEY, 0)
+    settle(G)
+    assert(world.visited[GLIMMER_PATH] == true, "shared option did not mark Glimmer")
+end)
+
+test("an unrecognized guidebook_fast_travel encoding warns once and disables", function()
+    local G = fresh()
+    local sd = {
+        games = { spyro1 = {
+            options = { guidebook_fast_travel = "sometimes" },
+            level_keys = { ["Stone Hill"] = STONE_KEY },
+        } },
+    }
+    G.configure(sd)
+    assert(H.count_logged("unrecognized option encoding: guidebook_fast_travel", true) == 1,
+        "expected one unrecognized-encoding WARN")
+    assert(G.status():find("enabled=false", 1, true), "status: " .. G.status())
+    G.configure(sd)
+    assert(H.count_logged("unrecognized option encoding: guidebook_fast_travel", true) == 1,
+        "the unrecognized-encoding WARN repeated")
 end)
 
 H.finish()
