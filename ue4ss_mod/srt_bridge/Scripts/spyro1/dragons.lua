@@ -5,10 +5,10 @@
 -- spyro1 dragons: send named checks from Collectable_Dragon_C actors and drive
 -- the signed debug_extra_dragons counter so the game's count matches the
 -- received Dragon items (spec = tests/lua/test_dragons.lua). Spyro-1-only, so
--- it runs only in Spyro 1 sessions. Threading: async poll thread, the
--- live-proven context for these calls. The reconcile drive itself (threading,
--- stable-level gate, [RECONCILE] logs) lives in reconcile_core.lua; the actor
--- watcher below feeds it.
+-- it runs only in Spyro 1 sessions. Threading: the actor watcher runs on the
+-- async poll thread; the reconcile drive's reads and writes run on the game
+-- thread via reconcile_core.lua (stable-level gate, [RECONCILE] logs). The
+-- actor watcher below feeds it.
 --
 -- API (main.lua): init{loc_id, log_sent, sent_checks (shared table ref),
 -- send_checks}, configure(slot_data, in_s1_session),
@@ -321,24 +321,21 @@ local function poll_dragons(region)
 end
 
 -- per-poll entry point: one snapshot feeds the transition invalidation, the
--- baseline readback, the watcher and the reconcile drive, in that order (the
--- drive acts on this tick's readback).
---- Run one poll: transition invalidation, baseline readback, dragon watcher,
---- then the reconcile drive.
+-- dragon watcher and the reconcile drive, in that order (the drive's job acts
+-- on this tick's readback).
+--- Run one poll: transition invalidation, dragon watcher, then the reconcile
+--- drive.
 --- @param world table game_state snapshot.
 function M.tick(world)
-  if not world.ok then
-    return
-  end
-  if world.changed then
+  if world.ok and world.changed then
     -- a world transition zeroes the debug-extra field and remakes the actors
-    R.note_level_change()
     identity_cache, warned_identity, dragon_state = {}, {}, {}
   end
 
-  R.anchor(world)
-  poll_dragons(world.region)
-  R.drive(world)
+  if world.ok then
+    poll_dragons(world.region)
+  end
+  R.tick(world)
 end
 
 --- Return the reconcile status line.

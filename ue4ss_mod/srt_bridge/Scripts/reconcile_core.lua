@@ -1,6 +1,6 @@
 -- Author: Tim Harrison
 -- Created: 2026-10-16
--- Updated: 2026-10-31
+-- Updated: 2026-12-23
 
 -- reconcile_core: the signed debug-extra reconcile drive shared by
 -- spyro1/dragons.lua, spyro2/orbs.lua and spyro3/eggs_hud.lua. It keeps a
@@ -8,9 +8,13 @@
 -- AP items by writing the game's own signed debug-extra field through its
 -- UFunction, re-asserting after every world transition (the engine zeroes the
 -- field), and never writing before the level has been playable for two ticks
--- (a write on the load screen hardlocks the game). Writes are idempotent and
--- refused while disarmed / vanilla / no-baseline. The [RECONCILE] debug lines
--- are the live verification surface.
+-- (a write on the load screen hardlocks the game). Every gamestate read and
+-- write runs in one ExecuteInGameThread job on the game thread (crash
+-- 2026-12-18: calling the debug-extra UFunction from the async poll thread
+-- wrote a stale gamestate pointer); the job obtains a fresh gamestate and
+-- aborts safely when it is nil/invalid. Writes are idempotent and refused
+-- while disarmed / vanilla / no-baseline. The [RECONCILE] debug lines are the
+-- live verification surface.
 
 local U = require("util")
 local logger = require("logger")
@@ -18,6 +22,7 @@ local O = require("option")
 
 local SETTLE_TICKS = 2 -- polls the level must hold before any write (a write on
                        -- the load screen hardlocks the game)
+local JOB_TIMEOUT = 5  -- seconds before an unfinished job is abandoned (and failed-job backoff)
 
 --- Build a reconcile module for one collectible.
 ---
@@ -54,6 +59,10 @@ local function new(cfg)
         readback_ok = false,    -- any successful in-level readback (type probe)
     }
     local seen_index = {}       -- AP item index -> true
+    local jobs = U.job_runner{log = function() return log end, timeout = JOB_TIMEOUT}
+    local can_write = false     -- ExecuteInGameThread available
+    local latest_epoch = nil    -- snapshot epoch of the newest poll seen
+    local rescue_gen = 0        -- bumped by an observed local rescue (stale-read guard)
 
     --- Arm the drive and log the slot-connect line.
     local function arm()
@@ -120,9 +129,24 @@ local function new(cfg)
         return type(c) == "number" and c or nil
     end
 
+    --- Return the gamestate's current level map path, or nil when unreadable.
+    --- @return string|nil
+    local function read_level_path(gs)
+        local level = U.safe(function()
+            return gs["current level"]
+        end, nil)
+        if level == nil then
+            return nil
+        end
+        return U.safe(function()
+            return level:ToString()
+        end, nil)
+    end
+
     --- Record one observed local pickup so the drive self-corrects next tick.
     function M.note_local_rescue()
         rec.save_collected = rec.save_collected + 1
+        rescue_gen = rescue_gen + 1
         log.debug(
             string.format(
                 "[RECONCILE] local rescue observed: save_collected %d -> %d (computed self-corrects next tick)",
@@ -170,7 +194,7 @@ local function new(cfg)
     end
 
     --- Record a successful write and log it, or log the failure.
-    local function finish_write(world, extra, ok)
+    local function finish_write(label, extra, ok)
         if not ok then
             log.error(
                 string.format(
@@ -189,7 +213,7 @@ local function new(cfg)
         if rec.reasserts_pending > 0 then
             rec.reasserts = rec.reasserts + 1
             rec.reasserts_pending = 0
-            tag = string.format(" re-assert #%d (level=%s)", rec.reasserts, world.region or world.path)
+            tag = string.format(" re-assert #%d (level=%s)", rec.reasserts, label or "?")
         end
         log.debug(
             string.format(
@@ -214,52 +238,8 @@ local function new(cfg)
         return nil
     end
 
-    --- Make one reconcile decision, writing the computed extra when it differs
-    --- (or a re-assert is pending); returns the extra written or nil.
-    --- @param world table game_state snapshot.
-    --- @return number|nil
-    function M.drive(world)
-        if not rec.armed or not rec.sync then
-            return skip("disarmed", true)
-        end
-        if not rec.baseline_set then
-            return skip("no_baseline", true)
-        end
-        local extra = clamp_extra(rec.received - rec.save_collected)
-        if not world.playable then
-            return skip("not_playable")
-        end
-        if world.ticks < SETTLE_TICKS then
-            return skip("level_stabilizing")
-        end
-        -- Idempotence OR pending re-assert: after a level change the game zeroed
-        -- the field, so a numerically-equal last_extra must still be re-written.
-        if rec.last_extra == extra and rec.reasserts_pending == 0 then
-            return nil
-        end
-        if not U.valid(world.gs) then
-            return skip("game_not_ready")
-        end
-        local ok = write_extra(world.gs, extra)
-        finish_write(world, extra, ok)
-        if not ok then return nil end
-        return extra
-    end
-
-    --- Anchor save_collected on the first playable-level read and re-sync it on
-    --- confirmed drift, healing missed pickups without touching rec.received. A
-    --- disagreeing read is applied only on a second consecutive agreement, since
-    --- mid-transition reads can return transient garbage. Load-screen and unknown
-    --- map reads are ignored.
-    --- @param world table game_state snapshot.
-    function M.anchor(world)
-        if not U.valid(world.gs) then
-            return
-        end
-        if not world.playable then
-            return
-        end
-        local n = read_save(world.gs)
+    --- Apply one in-domain readback: anchor, confirm drift, or ignore.
+    local function apply_readback(n)
         -- domain guard: the count lives in [0, cfg.total]; anything else is a bad
         -- readback (wrong type routing / unwrapped garbage) and must not touch
         -- the engine
@@ -304,6 +284,60 @@ local function new(cfg)
                 )
             )
         end
+    end
+
+    --- Make one reconcile decision on the game thread, writing the computed
+    --- extra when it differs (or a re-assert is pending). Returns whether the
+    --- job succeeded (false backs the runner off for a failed write).
+    local function drive_locked(gs, expected)
+        if not rec.armed or not rec.sync then
+            skip("disarmed", true)
+            return true
+        end
+        if not rec.baseline_set then
+            skip("no_baseline", true)
+            return true
+        end
+        if not expected.playable then
+            skip("not_playable")
+            return true
+        end
+        if expected.ticks < SETTLE_TICKS then
+            skip("level_stabilizing")
+            return true
+        end
+        local extra = clamp_extra(rec.received - rec.save_collected)
+        -- Idempotence OR pending re-assert: after a level change the game zeroed
+        -- the field, so a numerically-equal last_extra must still be re-written.
+        if rec.last_extra == extra and rec.reasserts_pending == 0 then
+            return true
+        end
+        local ok = write_extra(gs, extra)
+        finish_write(expected.label, extra, ok)
+        return ok
+    end
+
+    --- Run one reconcile job on the game thread: validate a fresh gamestate,
+    --- anchor the readback, then drive the write.
+    local function run_job(expected, read_gen)
+        if expected.epoch ~= latest_epoch then
+            rec.last_skip_reason = "stale"
+            return true
+        end
+        local gs = U.game_state()
+        if gs == nil then
+            rec.last_skip_reason = "game_not_ready"
+            return true
+        end
+        if read_level_path(gs) ~= expected.path then
+            rec.last_skip_reason = "stale"
+            return true
+        end
+        local n = read_save(gs)
+        if read_gen == rescue_gen then
+            apply_readback(n)
+        end
+        return drive_locked(gs, expected)
     end
 
     --- Count a received item once per AP item index; ReceivedItems is cumulative,
@@ -384,18 +418,49 @@ local function new(cfg)
         end
     end
 
-    --- Run the drive for a session with no actor watcher (Spyro 2/3): note the
-    --- world transition, anchor the readback, then drive the counter.
+    --- Return whether the async poll may submit a reconcile job this tick.
+    local function drive_ready(world)
+        if not rec.armed or not rec.sync then
+            skip("disarmed", true)
+            return false
+        end
+        if not world.playable then
+            skip("not_playable")
+            return false
+        end
+        return can_write and jobs.ready()
+    end
+
+    --- Run one poll: note the world transition and submit the serialized
+    --- game-thread job (anchor readback + drive write) when one may be due.
     --- @param world table game_state snapshot.
     function M.tick(world)
+        if world == nil then
+            return
+        end
+        if world.epoch ~= nil then
+            latest_epoch = world.epoch
+        end
         if not world.ok then
             return
         end
         if world.changed then
             M.note_level_change()
         end
-        M.anchor(world)
-        M.drive(world)
+        if not drive_ready(world) then
+            return
+        end
+        local expected = {
+            epoch = world.epoch,
+            path = world.path,
+            playable = world.playable,
+            ticks = world.ticks,
+            label = world.region or world.path,
+        }
+        local read_gen = rescue_gen
+        jobs.submit(function()
+            return run_job(expected, read_gen)
+        end, {desc = "reconcile job (" .. cfg.kind .. ")", fail = "reconcile " .. cfg.kind})
     end
 
     --- Return the reconcile status line.
@@ -413,11 +478,16 @@ local function new(cfg)
         rec.last_skip_reason = nil
         rec.readback_ok = false
         seen_index = {}
+        latest_epoch = nil
     end
 
-    --- Bind the logger from opts {log}.
+    --- Bind the logger from opts {log} and detect the game-thread API.
     function M.init(opts)
         log = logger.leveled(TAG, opts and opts.log)
+        can_write = U.can_write()
+        if not can_write then
+            log.error("ExecuteInGameThread unavailable — reconcile disabled")
+        end
     end
 
     M.tag = TAG

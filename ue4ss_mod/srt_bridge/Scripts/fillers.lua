@@ -11,6 +11,9 @@
 -- docs/kismet/BP_CPS1999_Playable.txt and docs/falcon_sdk_dump/). The
 -- gamestate's code.* globals are written for the game's own spawn path, never
 -- trusted as proof: their handler has guards that skip the apply silently.
+-- The async poll only decides work from pure Lua state and submits one
+-- ExecuteInGameThread job; the job obtains a fresh gamestate and pawn, reads
+-- what the pawn shows, plans the look and applies looks/lives/traps.
 
 local U = require("util")
 local logger = require("logger")
@@ -113,6 +116,7 @@ local safe = U.safe
 local valid = U.valid
 local num = U.prop
 local actor_key = U.actor_key
+local DEAD = {}             -- sentinel: a mesh/pawn went away mid-read
 
 --- Return obj's full name, or nil when it cannot be read.
 --- @return string|nil
@@ -158,6 +162,14 @@ local function read_global(gs, key)
     return tonumber(v)
 end
 
+--- Return the gamestate's current level map path, or nil when unreadable.
+--- @return string|nil
+local function read_level_path(gs)
+    local lvl = safe(function() return gs["current level"] end, nil)
+    if lvl == nil then return nil end
+    return safe(function() return lvl:ToString() end, nil)
+end
+
 -- ---------------------------------------------------------------------------
 -- cheat tints
 -- ---------------------------------------------------------------------------
@@ -166,6 +178,7 @@ end
 --- @return table, table
 local function tint_entries(pawn)
     local raw, colors = {}, {}
+    if not valid(pawn) then return raw, colors end
     local arr = safe(function() return pawn["CheatTints"] end, nil)
     if arr == nil then return raw, colors end
     pcall(function()
@@ -202,14 +215,26 @@ end
 -- ---------------------------------------------------------------------------
 --- Return the pawn's skeletal mesh component, or nil.
 local function pawn_mesh(pawn)
+    if not valid(pawn) then return nil end
     local mesh = safe(function() return pawn.Mesh end, nil)
     if not valid(mesh) then return nil end
     return mesh
 end
 
+--- Return whether pawn is still alive and still the one being read.
+local function pawn_still(pawn, key)
+    if not valid(pawn) then return false end
+    if key ~= nil and actor_key(pawn) ~= key then return false end
+    local ctl = U.controlled_pawn()
+    if ctl == nil then return true end
+    return actor_key(ctl) == (key or actor_key(pawn))
+end
+
 --- Return the mesh's component scale, or nil when unreadable.
 local function mesh_scale(mesh)
+    if not valid(mesh) then return nil end
     local scale = safe(function() return mesh:GetComponentScale() end, nil)
+    if not valid(mesh) then return nil end
     if scale == nil then scale = safe(function() return mesh:K2_GetComponentScale() end, nil) end
     return scale
 end
@@ -245,26 +270,56 @@ local function leaf_name(name)
     return name:match("([%w_]+)%.[%w_]+$") or name
 end
 
---- Return whether the pawn wears a skin: a mesh other than vanilla Spyro's.
-local function skin_active(mesh)
-    local name = obj_name(safe(function() return mesh.SkeletalMesh end, nil))
-    return name ~= nil and leaf_name(name) ~= VANILLA_MESH
+--- Read one mesh field, returning DEAD when the mesh or pawn went away.
+local function read_mesh_value(pawn, key, mesh, fn)
+    if not valid(mesh) or not pawn_still(pawn, key) then return DEAD end
+    local ok, value = pcall(fn)
+    if not ok or not valid(mesh) or not pawn_still(pawn, key) then return DEAD end
+    return value
+end
+
+--- Return the mesh's component scale, or DEAD when the mesh went away.
+local function read_scale(pawn, key, mesh)
+    if not valid(mesh) or not pawn_still(pawn, key) then return DEAD end
+    local ok, scale = pcall(function() return mesh:GetComponentScale() end)
+    if not ok or scale == nil then
+        if not valid(mesh) or not pawn_still(pawn, key) then return DEAD end
+        ok, scale = pcall(function() return mesh:K2_GetComponentScale() end)
+    end
+    if not ok or not valid(mesh) or not pawn_still(pawn, key) then return DEAD end
+    return scale
 end
 
 --- Read what the pawn currently shows (mesh, slot 0, anim, scale, tints).
+--- Returns a minimal shown with unstable=true when the pawn/mesh disappears
+--- mid-read, so no look is planned from a dead userdata.
 --- @return table
-local function read_shown(pawn)
+local function read_shown(pawn, key)
     local raw, colors = tint_entries(pawn)
+    local minimal = {tints = raw, colors = colors}
+    if not pawn_still(pawn, key) then
+        return {tints = raw, colors = colors, unstable = true}
+    end
     local mesh = pawn_mesh(pawn)
-    if mesh == nil then return {tints = raw, colors = colors} end
-    local skeletal = obj_name(safe(function() return mesh.SkeletalMesh end, nil))
+    if mesh == nil then return minimal end
+    local unstable = {tints = raw, colors = colors, unstable = true}
+    local material = read_mesh_value(pawn, key, mesh, function() return mesh:GetMaterial(0) end)
+    if material == DEAD then return unstable end
+    local anim = read_mesh_value(pawn, key, mesh, function() return mesh:GetAnimInstance() end)
+    if anim == DEAD then return unstable end
+    local scale = read_scale(pawn, key, mesh)
+    if scale == DEAD then return unstable end
+    local skeletal_obj = read_mesh_value(pawn, key, mesh, function() return mesh.SkeletalMesh end)
+    if skeletal_obj == DEAD then return unstable end
+    local skeletal = obj_name(skeletal_obj)
+    local skinned = skeletal ~= nil and leaf_name(skeletal) ~= VANILLA_MESH
     return {
         mesh = mesh,
-        material = mesh_material(mesh),
-        anim = mesh_anim(mesh),
-        scale = mesh_scale(mesh),
+        material = material,
+        anim = anim,
+        scale = scale,
         skeletal = skeletal,
-        skinned = skin_active(mesh),
+        skinned = skinned,
         tints = raw,
         colors = colors,
     }
@@ -394,15 +449,24 @@ end
 --- Add the mode part of the plan: plan.big / plan.flat carry the wanted state.
 local function plan_modes(shown, plan)
     local want = look.modes["ICheatCodeBigHeadMode"] ~= nil
-    if want ~= big_head_on(shown) then plan.big = want end
+    if want ~= big_head_on(shown) then
+        plan.big = want
+    else
+        applied_modes["ICheatCodeBigHeadMode"] = want
+    end
     local flat_want = look.modes["ICheatCodeFlatSpyroMode"] ~= nil
-    if flat_want ~= scale_is(shown.scale, FLAT_SCALE) then plan.flat = flat_want end
+    if flat_want ~= scale_is(shown.scale, FLAT_SCALE) then
+        plan.flat = flat_want
+    elseif shown.scale ~= nil then
+        applied_modes["ICheatCodeFlatSpyroMode"] = flat_want
+    end
 end
 
 --- Return the look plan for the pawn, or nil when it already shows the look.
 --- @return table|nil
 local function plan_look(shown)
     if os.time() < look_backoff then return nil end
+    if shown.unstable then return nil end
     if shown.mesh == nil then
         hold("look skipped: pawn mesh unavailable, will retry")
         return nil
@@ -616,6 +680,7 @@ local function apply_flat(gs, mesh, on)
     local state = on and "on" or "off"
     local back = mesh_scale(mesh)
     if scale_is(back, want) then
+        applied_modes["ICheatCodeFlatSpyroMode"] = on
         look_failure = nil
         log.info("flat spyro " .. state .. " (mesh scale verified)")
     else
@@ -623,31 +688,55 @@ local function apply_flat(gs, mesh, on)
     end
 end
 
+--- Return whether the pawn's mesh is still valid and attached to the pawn.
+local function mesh_live(mesh, pawn, key)
+    return valid(mesh) and pawn_still(pawn, key)
+end
+
 --- Apply a look plan: modes first (their handlers rebuild the mesh material),
 --- the tint last so it survives them.
-local function apply_look(gs, pawn, plan)
-    if plan == nil then return end
+local function apply_look(gs, pawn, key, plan)
+    if plan == nil or not pawn_still(pawn, key) then return end
     local mesh = pawn_mesh(pawn)
     if mesh == nil then return end
     if plan.big ~= nil then apply_bighead(gs, mesh, plan.big) end
+    if not mesh_live(mesh, pawn, key) then return end
     if plan.flat ~= nil then apply_flat(gs, mesh, plan.flat) end
-    if plan.color ~= nil then apply_tint(gs, pawn, mesh, plan.color, plan.tint, plan.name) end
+    if plan.color ~= nil and mesh_live(mesh, pawn, key) then
+        apply_tint(gs, pawn, mesh, plan.color, plan.tint, plan.name)
+    end
+end
+
+--- Return the fresh gamestate for this job, or nil when not ready/safe.
+local function job_gs(expected_path)
+    if not can_write then return nil end
+    local gs = U.game_state()
+    if not valid(gs) then return nil end
+    if expected_path ~= nil and read_level_path(gs) ~= expected_path then return nil end
+    return gs
+end
+
+local find_pawn
+
+--- Apply traps to the pawn and consume the applied count.
+local function apply_traps(pawn, traps)
+    if traps <= 0 then return end
+    for _ = 1, traps do apply_trap(pawn) end
+    traps_received = math.max(traps_received - traps, 0)
 end
 
 --- Grant lives and apply the due look changes and traps on the game thread.
-local function run_job(gs, pawn, lives, traps, plan)
+local function run_job(expected_path, lives, traps, look_due)
+    local gs = job_gs(expected_path)
+    if gs == nil then return true end
     grant_lives(gs, lives)
-    if pawn == nil or not valid(pawn) then return end
-    apply_look(gs, pawn, plan)
-    for _ = 1, traps do apply_trap(pawn) end
-end
-
---- Queue a look/trap job on the one-job game-thread runner.
-local function submit(gs, pawn, lives, traps, plan)
-    local target = (plan ~= nil or traps > 0) and pawn or nil
-    jobs.submit(function()
-        return run_job(gs, target, lives, traps, plan)
-    end)
+    local pawn, key = find_pawn()
+    if not valid(pawn) then return true end
+    local shown = read_shown(pawn, key)
+    if not shown.unstable then probe(gs, key, shown) end
+    apply_look(gs, pawn, key, look_due and plan_look(shown) or nil)
+    apply_traps(pawn, traps)
+    return true
 end
 
 -- ---------------------------------------------------------------------------
@@ -749,7 +838,7 @@ local function expire_look(now)
 end
 
 --- Find the pawn and its actor key, forgetting the tint state for a new pawn.
-local function find_pawn()
+find_pawn = function()
     local pawn = U.controlled_pawn() or safe(function() return FindFirstOf(PAWN_CLASS) end, nil)
     local key = valid(pawn) and actor_key(pawn) or nil
     if not key then return nil, nil end
@@ -764,30 +853,29 @@ local function write_ready(world)
     return world.ticks >= STABLE_TICKS or traps_received > 0
 end
 
---- Return whether this poll has work: a due look, lives or trapped hits.
-local function due_work(look_due, lives, traps, pawn)
-    if look_due then return true end
-    if lives <= 0 and traps == 0 then return false end
-    return traps == 0 or pawn ~= nil
+--- Return whether any look state may need a job (active, applied, or expiring).
+local function look_active()
+    if look.color ~= nil or next(look.modes) ~= nil or tint.on or tint.mid ~= nil then return true end
+    for _, on in pairs(applied_modes) do
+        if on then return true end
+    end
+    return false
 end
 
---- Poll the world snapshot, reconcile the desired look, and submit due work.
+--- Poll the world snapshot, decide from module state whether work is due, and
+--- submit the single game-thread job.
 --- @param world table game_state snapshot.
 function M.tick(world)
     if not write_ready(world) or not jobs.ready() then return end
     expire_look(os.time())
-    local pawn, key = find_pawn()
-    local plan
-    if key ~= nil then
-        local shown = read_shown(pawn)
-        probe(world.gs, key, shown)
-        plan = plan_look(shown)
-    end
     local lives = math.max(lives_received - lives_granted, 0)
     local traps = traps_received
-    if not due_work(plan ~= nil, lives, traps, pawn) then return end
-    traps_received = 0
-    submit(world.gs, pawn, lives, traps, plan)
+    local look_due = look_active() and os.time() >= look_backoff
+    if not look_due and lives <= 0 and traps == 0 then return end
+    local expected_path = world.path
+    jobs.submit(function()
+        return run_job(expected_path, lives, traps, look_due)
+    end, {desc = "filler job", fail = "filler apply"})
 end
 
 --- Return a one-line status summary of lives, look and traps.

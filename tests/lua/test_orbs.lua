@@ -40,5 +40,7 @@ local ctx = {
 function ctx.fresh() return R.load(ctx) end
 
 R.standard(ctx)
+R.in_flight(ctx, "12")
+R.invalid_gs(ctx, "13")
 
 H.finish()

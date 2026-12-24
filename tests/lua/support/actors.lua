@@ -64,6 +64,7 @@ end
 --- @param world table The fake world to read.
 function A.install(world)
     FindFirstOf = function(cls)
+        if cls == "FalconGameState_C" then return world.gs end
         if cls ~= "BP_CPS1999_Playable_C" then return nil end
         return world.pawn and world.pawn.actor or nil
     end

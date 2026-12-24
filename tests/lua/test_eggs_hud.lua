@@ -43,5 +43,7 @@ R.standard(ctx)
 local M = ctx.fresh()
 H.ok(M.is_item("Spyro 3: Dragon Egg") == true, "12: is_item true for the real item")
 H.ok(M.is_item("Spyro 1: Dragon Egg") == false, "12: is_item false for another game's egg item")
+R.in_flight(ctx, "13")
+R.invalid_gs(ctx, "14")
 
 H.finish()

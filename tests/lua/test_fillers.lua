@@ -20,9 +20,11 @@ local fstring = H.fstring
 -- ---------------------------------------------------------------------------
 -- fake gamestate + pawn
 -- ---------------------------------------------------------------------------
-local world = { lives = 0, pawn = nil, health = nil }
+local world = { lives = 0, pawn = nil, health = nil, gs_valid = true }
 local level = "/LS102_StoneHill/Maps/"
-local gs = setmetatable({}, { __index = function(_, k)
+local gs = setmetatable({
+    IsValid = function() return world.gs_valid end,
+}, { __index = function(_, k)
     if k == "current level" then return fstring(level) end
     if k == "enabledCheat" then return fstring("") end
     if k == "add item to player inventory" then return function(item, n)
@@ -37,10 +39,12 @@ local gs = setmetatable({}, { __index = function(_, k)
     end end
     -- game signature: GetGlobalFloatValue(FString Key, float& Value)
     if k == "GetGlobalFloatValue" then return function(_, key, out)
+        assert(H.thread, "global float read off the game thread")
         out.Value = world.floats[key] or 0
         return true
     end end
 end })
+world.gs = gs
 
 -- default purple first, like a real tint table would plausibly start
 local TINTS = { {0.5, 0.2, 0.8}, {0.9, 0.1, 0.1}, {0.1, 0.2, 0.9}, {1, 0.5, 0.7},
@@ -103,7 +107,10 @@ local function new_pawn(opts)
 
     -- the anim instance: the game's big head lives in the anim graph's flag
     local anim = { CheatBigHeadEnabled = false, notified = nil }
-    anim.GetFullName = function() return "AnimBlueprintGeneratedClass ABP_CPS1999_C.ABP_CPS1999_C" end
+    anim.GetFullName = function()
+        assert(H.thread, "anim name read off the game thread")
+        return "AnimBlueprintGeneratedClass ABP_CPS1999_C.ABP_CPS1999_C"
+    end
     anim.INotifyCheatBigHead = function(_, on)
         assert(H.thread, "INotifyCheatBigHead off the game thread")
         anim.notified = on
@@ -123,9 +130,13 @@ local function new_pawn(opts)
         skeletal = "SkeletalMesh SK_CPS1999_Spyro.SK_CPS1999_Spyro",
     }
     if opts and opts.skin then mesh.skeletal = opts.skin end
-    mesh.SkeletalMesh = { GetFullName = function() return mesh.skeletal end }
+    mesh.SkeletalMesh = { GetFullName = function()
+        assert(H.thread, "skeletal mesh read off the game thread")
+        return mesh.skeletal
+    end }
     mesh.IsValid = function() return true end
     mesh.GetMaterial = function(_, slot)
+        assert(H.thread, "GetMaterial off the game thread")
         assert(slot == 0, "unexpected material slot " .. tostring(slot))
         return mesh.material0
     end
@@ -161,14 +172,23 @@ local function new_pawn(opts)
         mesh.mids[#mesh.mids + 1] = mid
         return mid
     end
-    mesh.GetAnimInstance = function() return mesh.anim end
+    mesh.GetAnimInstance = function()
+        assert(H.thread, "GetAnimInstance off the game thread")
+        return mesh.anim
+    end
     mesh.SetWorldScale3D = function(_, v)
         assert(H.thread, "SetWorldScale3D off the game thread")
         mesh.scale = { X = v.X, Y = v.Y, Z = v.Z }
         P.modes.ICheatCodeFlatSpyroMode = v.X < 1
     end
-    mesh.GetComponentScale = function() return mesh.scale end
-    mesh.K2_GetComponentScale = function() return mesh.scale end
+    mesh.GetComponentScale = function()
+        assert(H.thread, "GetComponentScale off the game thread")
+        return mesh.scale
+    end
+    mesh.K2_GetComponentScale = function()
+        assert(H.thread, "K2_GetComponentScale off the game thread")
+        return mesh.scale
+    end
     P.mesh = mesh
 
     P.health = nil
@@ -177,10 +197,20 @@ local function new_pawn(opts)
         P.hp = 3
     end
     P.actor = setmetatable({}, { __index = function(_, k)
-        if k == "IsValid" then return function() return true end end
-        if k == "GetAddress" then return function() return P.addr end end
-        if k == "Mesh" then return P.mesh end
+        if k == "IsValid" then return function()
+            assert(H.thread, "pawn IsValid off the game thread")
+            return true
+        end end
+        if k == "GetAddress" then return function()
+            assert(H.thread, "pawn address read off the game thread")
+            return P.addr
+        end end
+        if k == "Mesh" then
+            assert(H.thread, "pawn Mesh read off the game thread")
+            return P.mesh
+        end
         if k == "CheatTints" then
+            assert(H.thread, "CheatTints read off the game thread")
             if opts and opts.no_tints then return nil end
             return tints
         end
@@ -241,6 +271,7 @@ local function fresh(keep_state)
     package.loaded["fillers"] = nil
     package.loaded["srtap_state"] = nil -- a fresh process: no cached file contents
     H.clear_queue()
+    world.gs_valid = true
     if not keep_state then
         os.remove(DIR .. "srtap_S1_P1.txt")
         os.remove(DIR .. "srtap_S2_P1.txt")
@@ -352,6 +383,7 @@ test("the look follows the pawn the player controller is driving", function()
     local parked = new_pawn()
     local restore = FindFirstOf
     FindFirstOf = function(cls)
+        if cls == "FalconGameState_C" then return world.gs end
         if cls == "BP_Controller_Player_C" then
             return { IsValid = function() return true end,
                      CurrentControlledPawn = P.actor }
@@ -836,8 +868,42 @@ test("one game-thread job at a time", function()
     assert(world.lives == 0 and world.pawn.tint == nil, "nothing written before the game thread runs")
     H.pump()
     assert(world.lives == 1 and world.pawn.tint == 3)
+    local mids = world.pawn.mesh.mid_count
     for _ = 1, 3 do H.tick(F, gs) end
-    assert(H.queued() == 0, "no work left, nothing queued")
+    assert(H.queued() == 1, "expected one re-check job for the active look, got " .. H.queued())
+    H.pump()
+    assert(world.lives == 1 and world.pawn.mesh.material0.color_index == 3,
+        "re-check job wrote duplicate state")
+    assert(world.pawn.mesh.mid_count == mids, "re-check rebuilt the MID")
+end)
+
+test("tick with no due work submits no job", function()
+    local F = fresh()
+    F.configure(SD)
+    settle(F)
+    assert(H.queued() == 0, "expected no job")
+    H.tick(F, gs)
+    assert(H.queued() == 0, "idle tick queued a job")
+end)
+
+test("the async tick decides without touching the pawn or gamestate", function()
+    local F = fresh()
+    F.configure(SD)
+    F.note_item("Turn Spyro Red", 0)
+    F.note_item("Extra Life", 1)
+    local P = world.pawn
+    local touched = false
+    world.pawn = setmetatable({}, { __index = function()
+        touched = true
+        error("async tick touched the pawn")
+    end })
+    for _ = 1, 8 do H.tick(F, gs) end
+    H.tick(F, gs)
+    assert(H.queued() == 1, "expected one queued job, got " .. H.queued())
+    assert(not touched, "the async tick read the pawn")
+    world.pawn = P
+    H.pump()
+    assert(world.lives == 1 and P.mesh.material0.color_index == 1, "job did not apply")
 end)
 
 test("unrelated items are ignored", function()
@@ -963,6 +1029,80 @@ test("status reports lives and look", function()
     settle(F)
     local s = F.status()
     assert(s == "lives granted=1 received=1 look=Turn Spyro Yellow+BigHeadMode traps=0", "got " .. s)
+end)
+
+test("a dead pawn mesh is never called and plans nothing", function()
+    local F = fresh()
+    F.configure(SD)
+    local P = world.pawn
+    local calls = 0
+    local dead = { IsValid = function() return false end }
+    for _, k in ipairs({"GetMaterial", "GetAnimInstance", "GetComponentScale",
+        "K2_GetComponentScale", "SetMaterial", "SetWorldScale3D",
+        "CreateDynamicMaterialInstance"}) do
+        dead[k] = function() calls = calls + 1; error("called dead mesh " .. k) end
+    end
+    P.mesh = dead
+    F.note_item("Turn Spyro Red", 0)
+    settle(F)
+    assert(calls == 0, "called " .. calls .. " methods on a dead mesh")
+    assert(H.queued() == 0, "queued a look built from a dead mesh")
+end)
+
+test("a mesh that dies mid-read is not called again and plans nothing", function()
+    local F = fresh()
+    F.configure(SD)
+    local P = world.pawn
+    local mesh = P.mesh
+    local original = mesh.GetMaterial
+    local dead_calls = 0
+    mesh.GetMaterial = function(self, slot)
+        local mat = original(self, slot)
+        mesh.IsValid = function() return false end
+        return mat
+    end
+    mesh.GetAnimInstance = function() dead_calls = dead_calls + 1; error("dead mesh anim") end
+    mesh.GetComponentScale = function() dead_calls = dead_calls + 1; error("dead mesh scale") end
+    F.note_item("Turn Spyro Red", 0)
+    settle(F)
+    assert(dead_calls == 0, "touched a dead mesh after it died mid-read")
+    assert(#mesh.sets == 0, "applied a look built from a dead mesh")
+    assert(H.queued() == 0, "queued a look from an unstable read")
+end)
+
+test("a pawn that disappears mid-read aborts without planning", function()
+    local F = fresh()
+    F.configure(SD)
+    local P = world.pawn
+    local mesh = P.mesh
+    local original = mesh.GetMaterial
+    local after = 0
+    mesh.GetMaterial = function(self, slot)
+        local mat = original(self, slot)
+        P.actor.IsValid = function() return false end
+        return mat
+    end
+    mesh.SetMaterial = function() after = after + 1; error("applied after pawn gone") end
+    F.note_item("Turn Spyro Red", 0)
+    settle(F)
+    assert(after == 0, "used a pawn after it disappeared mid-read")
+    assert(#mesh.sets == 0, "applied a look after the pawn disappeared")
+end)
+
+test("a pawn disappearing before the game-thread job is handled safely", function()
+    local F = fresh()
+    F.configure(SD)
+    local P = world.pawn
+    F.note_item("Turn Spyro Red", 0)
+    for _ = 1, 8 do H.tick(F, gs) end
+    H.tick(F, gs)
+    assert(H.queued() == 1, "expected one queued job, got " .. H.queued())
+    world.pawn = nil
+    H.pump()
+    world.pawn = new_pawn()
+    ticks(F, 1)
+    assert(world.pawn.tint == 1, "look not applied once a pawn returned: " .. tostring(world.pawn.tint))
+    assert(#P.mesh.sets == 0, "touched the vanished pawn")
 end)
 
 os.remove(DIR .. "srtap_S1_P1.txt")

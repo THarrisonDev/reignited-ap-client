@@ -16,6 +16,10 @@ package.path = (debug.getinfo(1, "S").source:match("^@(.*[/\\])") or "./") .. "s
 local H = require("harness")
 local R = require("reconcile")
 
+local function ticks(M, g, n)
+    for _ = 1, n do H.tick(M, g); H.pump() end
+end
+
 -- Artisans holds most cases, the other two cover the watcher and re-assert.
 local REGIONS = {
     ["/LS101_ArtisansHome/Maps/"] = "Artisans",
@@ -105,12 +109,12 @@ local source = H.read_file(SOURCE)
 M, g = ctx.fresh()
 M.configure(ctx.sd(), true)
 M.note_item(ctx.item, 1)
-H.ticks(M, g, 3) -- extra=1 written
+ticks(M, g, 3) -- extra=1 written
 local rescued = make_dragon("Nestor", false)
 dragon_actors = { rescued }
-H.ticks(M, g, 2) -- first sight: state cached as false (no rescue note)
+ticks(M, g, 2) -- first sight: state cached as false (no rescue note)
 rescued["Collected_Dragons"] = true
-H.ticks(M, g, 1)
+ticks(M, g, 1)
 H.ok(M.status():find("save=1", 1, true) ~= nil, "6: local rescue bumps save_collected")
 H.ok(g.extra_written == 0, "6: computed self-corrects (received 1 - save 1 = 0)")
 
@@ -120,19 +124,19 @@ M.configure(ctx.sd(), true)
 local d1 = make_dragon("Nestor", false)
 dragon_actors = { d1 }
 env.set_send(false, "socket gone")
-H.ticks(M, g, 3) -- actor cached as false
+ticks(M, g, 3) -- actor cached as false
 d1["Collected_Dragons"] = true
-H.ticks(M, g, 1)
+ticks(M, g, 1)
 H.ok(env.sends() >= 1, "7: send attempted")
 H.ok(next(env.sent_checks) == nil, "7: failed send does not mark sent_checks")
 env.set_send(true)
 local d1b = make_dragon("Nestor", true, 0x9999) -- fresh instance (address recycling)
 dragon_actors = { d1b }
-H.ticks(M, g, 2)
+ticks(M, g, 2)
 H.ok(env.sent_checks[100011] == true, "7: catch-up send after a failed attempt marks sent_checks")
 
 -- 8. duplicate actor re-fire sends nothing
-H.ticks(M, g, 2)
+ticks(M, g, 2)
 H.ok(env.sends() == 2, "8: already-sent actor re-fires nothing (sends=" .. env.sends() .. ")")
 
 -- 9. unresolvable identity never sends; WARN once per actor
@@ -141,9 +145,9 @@ M.configure(ctx.sd(), true)
 local d9 = make_dragon("UnknownDragon", false, 0x4242)
 d9["PhasmidObjectSave"] = { GetSaveParam = function() end }
 dragon_actors = { d9 }
-H.ticks(M, g, 3)
+ticks(M, g, 3)
 d9["Collected_Dragons"] = true
-H.ticks(M, g, 1)
+ticks(M, g, 1)
 H.ok(H.count_logged("WARN unresolved dragon identity", true) == 1,
     "9: unresolved identity warns once (got " .. H.count_logged("WARN unresolved dragon identity", true) .. ")")
 H.ok(next(env.sent_checks) == nil, "9: nothing sent for an unresolvable identity")
@@ -153,9 +157,9 @@ M, g, env = ctx.fresh()
 M.configure(ctx.sd(), true)
 local d10 = make_dragon("Fairy", false, 0x5151)
 dragon_actors = { d10 }
-H.ticks(M, g, 3)
+ticks(M, g, 3)
 d10["Collected_Dragons"] = true
-H.ticks(M, g, 1)
+ticks(M, g, 1)
 H.ok(next(env.sent_checks) == nil, "10: Fairy candidate never sends")
 
 -- 11. identity decoding retained: the UTF-16LE decode path survives the move
@@ -173,7 +177,7 @@ ctx.before_reset = nil
 M, g = ctx.fresh()
 M.configure(ctx.vanilla_sd(), true)
 M.note_item(ctx.item, 1)
-H.ticks(M, g, 2)
+ticks(M, g, 2)
 H.ok(g.extra_written == 0, "15: reconfigured vanilla never writes")
 
 -- 16. identity candidates: save param first, then DialogueTable.RowName,
@@ -185,18 +189,21 @@ local d16 = make_dragon("Fairy", false, 0x6161)
 d16["PhasmidObjectSave"] = { GetSaveParam = function() error("no save component") end }
 d16["DialogueTable"] = { RowName = ftext("CNS1101_Nestor") }
 dragon_actors = { d16 }
-H.ticks(M, g, 3)
+ticks(M, g, 3)
 d16["Collected_Dragons"] = true
-H.ticks(M, g, 1)
+ticks(M, g, 1)
 H.ok(env.sent_checks[100011] == true, "16: DialogueTable.RowName resolves when the save param fails")
 local d16b = make_dragon("Nestor", true, 0x7171)
 d16b["PhasmidObjectSave"] = { GetSaveParam = function(self, i, j, out) out.paramName = ftext("None") end }
 M, g, env = ctx.fresh()
 M.configure(ctx.sd(), true)
 dragon_actors = { d16b }
-H.ticks(M, g, 3)
+ticks(M, g, 3)
 H.ok(env.sent_checks[100011] == true, "16: display Name is the last-resort candidate")
 H.ok(child_name_calls == 0, "16: GetChildActorName is never called (got " .. child_name_calls .. ")")
 H.ok(source:find("GetChildActorName%(") == nil, "16: no GetChildActorName call in the module source")
+
+R.in_flight(ctx, "17")
+R.invalid_gs(ctx, "18")
 
 H.finish()
