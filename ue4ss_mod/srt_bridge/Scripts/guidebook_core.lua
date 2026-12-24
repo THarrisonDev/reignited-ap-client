@@ -1,15 +1,15 @@
 -- Author: Tim Harrison
 -- Created: 2026-11-03
--- Updated: 2026-11-13
+-- Updated: 2026-12-23
 
 -- guidebook_core: factory behind the per-game spyroN/guidebook.lua modules. It
--- marks a received level key's level as visited in the game, so the level is
--- listed in the in-game Guide Book before the player has ever entered it, and
--- it marks that level's homeworld too: the book lists a homeworld's levels on a
--- page of its own, and the page only exists once the hub's path is visited, so
--- a key to a hub the player has never entered would otherwise stay invisible.
--- With the slot's Open World option on it also marks every homeworld visited, so
--- the Guide Book's own travel lists the hubs; the book's jump is the game's
+-- marks a received level key's level path and its homeworld path visited in the
+-- game, so the Guide Book lists the level and can travel straight to it, and
+-- the homeworld page exists. Ending levels (cfg.ending_levels) mark ONLY their
+-- homeworld path: their own entrance gate (boss dragon-head door, orb/egg gate,
+-- etc.) stays the way in, so the book cannot jump into them directly.
+-- With the slot's Open World option on it marks every homeworld visited, so the
+-- Guide Book's own travel lists the hubs; the book's jump is the game's
 -- feature (do level jump -> begin level load), not something this mod drives.
 --
 -- Slot data: games.<game>.level_keys, games.<game>.level_homeworlds, and the
@@ -17,7 +17,9 @@
 -- games.<game>.options first, then the shared options table. A seed without the
 -- key is legacy (before the option existed) and keeps the old rule: enabled when
 -- keys exist or open_world is on. An explicit 0 disables key visits; Open World
--- still implies fast travel, matching the world and simulator.
+-- still implies fast travel, matching the world and simulator. A seed with no
+-- level_homeworlds mapping marks an ordinary key's level alone; an ending-level
+-- key has no homeworld to reveal and writes nothing.
 --
 -- The write is the gamestate's own `set level visited`, the call `complete
 -- level load` makes (it is not `save progression`, which stays banned). Every
@@ -34,7 +36,8 @@ local JOB_TIMEOUT = 5       -- seconds before an unfinished job is abandoned (an
 --- Build a guide-book visit module for one game.
 --- @return table
 local function new(cfg)
-    -- cfg: {game = "spyro1", tag = "[GUIDE]", label = " (spyro2)", prefix = "spyro2 "}
+    -- cfg: {game = "spyro1", tag = "[GUIDE]", label = " (spyro2)", prefix = "spyro2 ",
+    --       ending_levels = { ["Gnasty Gnorc"] = true }}
 
     local M = {}
 
@@ -42,6 +45,7 @@ local function new(cfg)
     local log = logger.tagged(TAG)
     local region_to_path = {}   -- "Stone Hill" -> "/LS102_StoneHill/Maps/"
     local homeworlds = cfg.homeworlds or {} -- region -> true (constants.lua)
+    local ending_levels = cfg.ending_levels or {} -- level region -> true
     local key_to_region = {}    -- key item name -> region, this seed
     local region_homeworld = {} -- level region -> its homeworld region, this seed
     local key_count = 0
@@ -117,7 +121,7 @@ local function new(cfg)
     end
 
     --- Queue the key's homeworld visit, so its page exists in the book. A seed
-    --- without the mapping (old slot data) marks the level alone.
+    --- without the mapping (old slot data) has no homeworld to reveal.
     local function queue_homeworld(region)
         local homeworld = region_homeworld[region]
         if homeworld == nil or listed[homeworld] then return end
@@ -209,12 +213,26 @@ local function new(cfg)
             cfg.label, tostring(enabled), key_count, tostring(open_world), tostring(fast_travel)))
     end
 
-    --- Mark a received level key item as held and queue its level's visit.
+    --- Mark a received level key item as held and queue its level and homeworld
+    --- visits. An ending level key queues only its homeworld, so its in-game
+    --- entrance gate still applies.
     function M.note_item(name, index)
         if not enabled then return end
         if type(name) ~= "string" then return end
         local region = key_to_region[name]
         if region == nil then return end
+        if ending_levels[region] then
+            held[region] = true
+            if region_homeworld[region] == nil then
+                log.debug(string.format("%s received (index %s); ending level has no homeworld mapping",
+                    name, tostring(index)))
+                return
+            end
+            queue_homeworld(region)
+            log.debug(string.format("%s received (index %s); guide book homeworld visit queued (ending level)",
+                name, tostring(index)))
+            return
+        end
         if region_to_path[region] == nil then
             if not warned[region] then
                 warned[region] = true
@@ -238,7 +256,7 @@ local function new(cfg)
         plan_pending(world.gs)
     end
 
-    --- Return a one-line heartbeat summary of keys held and levels listed.
+    --- Return a one-line heartbeat summary of keys held and regions listed.
     function M.status()
         local held_count, listed_count, pending_count = 0, 0, 0
         for _ in pairs(held) do held_count = held_count + 1 end
