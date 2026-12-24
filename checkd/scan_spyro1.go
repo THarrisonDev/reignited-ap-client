@@ -14,24 +14,26 @@ package main
 // byte length for the transient-skip log. S1 eggs and completion events never
 // seed known=false (only done ones have save records), so they bypass
 // ingestNamed. Gnasty's Loot has no completion record: its event fires with
-// the Loot's "All Gems" gem threshold.
-func (d *daemon) scanSpyro1(path string, entry []byte, saveLen int) {
+// the Loot's "All Gems" gem threshold. It returns false on the transient-skip
+// path.
+func (d *daemon) scanSpyro1(path string, entry []byte, saveLen int) bool {
 	dragons, stats := ScanSave(entry)
 	eggs, eggStats := ScanEggs(entry)
 	gems, gemStats := ScanGems(entry)
 	sps, spStats := ScanSkillPoints(entry)
 	events, evStats := ScanS1Events(entry)
 	if len(dragons) == 0 && len(eggs) == 0 && len(gems) == 0 && len(sps) == 0 && len(events) == 0 {
-		d.logf("scan: 0 dragons, 0 eggs, 0 gem regions, 0 skill points, 0 completions in %s (%d bytes, %d/%d/%d/%d/%d markers, %d/%d/%d/%d/%d skipped): transient, skipping",
+		d.scanLogf("scan: 0 dragons, 0 eggs, 0 gem regions, 0 skill points, 0 completions in %s (%d bytes, %d/%d/%d/%d/%d markers, %d/%d/%d/%d/%d skipped): transient, skipping",
 			path, saveLen, stats.Markers, eggStats.Markers, gemStats.Markers, spStats.Markers, evStats.Markers,
 			stats.Skipped, eggStats.Skipped, gemStats.Skipped, spStats.Skipped, evStats.Skipped)
-		return
+		return false
 	}
 	fresh := d.s1Fresh(dragons, eggs, gems, sps, events)
 	if !d.baselineOn {
 		d.logBaselineS1(dragons, eggs, gems, sps)
 	}
 	d.finishBaseline(fresh)
+	return true
 }
 
 // s1Fresh marks the scanned Spyro 1 records known and returns the checks the

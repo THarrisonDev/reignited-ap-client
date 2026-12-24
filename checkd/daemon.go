@@ -29,6 +29,9 @@ type daemon struct {
 	sparxKnown   map[string]bool
 	lastPath     string
 	lastMtime    int64
+	retryPath    string // save version whose failure/transient skip was already logged
+	retryMtime   int64
+	scanQuiet    bool   // this poll's save version already logged a failure/transient
 	layoutErrs   int    // consecutive polls whose save entry could not be read
 	noticeText   string // current player notice ("" = none)
 	baselineOn   bool
@@ -135,6 +138,8 @@ func (d *daemon) resetScan() {
 	d.baselineOn = false
 	d.warnedNoSave = false
 	d.lastPath, d.lastMtime = "", 0
+	d.retryPath, d.retryMtime = "", 0
+	d.scanQuiet = false
 }
 
 func (d *daemon) newestSave() (string, int64, bool) {
@@ -200,6 +205,8 @@ func (d *daemon) openSession(s session) {
 }
 
 // scanNewest scans the newest save once it has changed since the last poll.
+// lastPath/lastMtime are committed only after a successful read and a real
+// (non-transient) scan, so a failed or transient version is retried next poll.
 func (d *daemon) scanNewest(s session) {
 	path, mtime, ok := d.newestSave()
 	if !ok {
@@ -212,23 +219,35 @@ func (d *daemon) scanNewest(s session) {
 	if path == d.lastPath && mtime == d.lastMtime {
 		return
 	}
-	d.lastPath, d.lastMtime = path, mtime
+	d.scanQuiet = path == d.retryPath && mtime == d.retryMtime
+	defer func() { d.scanQuiet = false }()
 	entry, data, ok := d.readSave(path, s)
-	if !ok {
+	if ok && d.scanGame(s, path, entry, data) {
+		d.retryPath, d.retryMtime = "", 0
+		d.lastPath, d.lastMtime = path, mtime
 		return
 	}
-	d.scanGame(s, path, entry, data)
+	d.retryPath, d.retryMtime = path, mtime
+}
+
+// scanLogf logs a scan failure or transient-skip line unless this poll retried
+// an unchanged save version that already logged one.
+func (d *daemon) scanLogf(format string, args ...any) {
+	if d.scanQuiet {
+		return
+	}
+	d.logf(format, args...)
 }
 
 // readSave reads the newest save and returns the session's entry from it.
 func (d *daemon) readSave(path string, s session) (entry, data []byte, ok bool) {
 	data, err := os.ReadFile(path)
 	if err != nil {
-		d.logf("scan error: read %s: %v", path, err)
+		d.scanLogf("scan error: read %s: %v", path, err)
 		return nil, nil, false
 	}
 	if len(data) < 4 || string(data[:4]) != "GVAS" {
-		d.logf("scan error: %s is not GVAS (mid-write?), skipping", path)
+		d.scanLogf("scan error: %s is not GVAS (mid-write?), skipping", path)
 		return nil, nil, false
 	}
 	// only the picked save counts: another slot's playthrough sends nothing
@@ -236,7 +255,7 @@ func (d *daemon) readSave(path string, s session) (entry, data []byte, ok bool) 
 	entry, found := saveEntry(data, idx)
 	if !found {
 		d.layoutErrs++
-		d.logf("scan error: %s has no save entry %d (unexpected layout), skipping", path, idx)
+		d.scanLogf("scan error: %s has no save entry %d (unexpected layout), skipping", path, idx)
 		if d.layoutErrs >= noticeLayoutErrs {
 			d.setNotice(noticeSaveScanFailed)
 		}
@@ -247,17 +266,19 @@ func (d *daemon) readSave(path string, s session) (entry, data []byte, ok bool) 
 	return entry, data, true
 }
 
-// scanGame runs the session game's scan body over the save entry.
-func (d *daemon) scanGame(s session, path string, entry, data []byte) {
+// scanGame runs the session game's scan body over the save entry and reports
+// whether the scan was real (false on the transient-skip path).
+func (d *daemon) scanGame(s session, path string, entry, data []byte) bool {
 	switch s.game {
 	case 0:
-		d.scanSpyro1(path, entry, len(data))
+		return d.scanSpyro1(path, entry, len(data))
 	case 1:
-		d.scanSpyro2(path, entry)
+		return d.scanSpyro2(path, entry)
 	case 2:
 		d.rawSave = data
-		d.scanSpyro3(path, entry)
+		return d.scanSpyro3(path, entry)
 	}
+	return false
 }
 
 // namedGroup is one family of named records to ingest under one check kind.

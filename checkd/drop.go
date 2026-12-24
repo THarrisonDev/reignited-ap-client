@@ -142,30 +142,51 @@ func (d *daemon) game() int {
 }
 
 // sendDrop resolves keys, together with any pending ones left by a failed
-// write, and writes them as a single checks.json drop. A key that does not
+// write, and writes them as a single checks.json drop. An unconsumed
+// checks.json is merged in front of the new checks, deduped by id, with a seq
+// greater than both; a corrupt one is logged and replaced. A key that does not
 // resolve is logged and discarded; if the write itself fails, the resolved
 // keys are kept in d.pending so the next poll retries them. resetScan clears
 // that field.
 func (d *daemon) sendDrop(keys []checkKey) {
 	d.dropTried = true
-	if len(d.pending) > 0 {
-		merged := append([]checkKey(nil), d.pending...)
-		seen := map[checkKey]bool{}
-		for _, k := range merged {
-			seen[k] = true
-		}
-		for _, k := range keys {
-			if !seen[k] {
-				merged = append(merged, k)
-			}
-		}
-		keys = merged
-		d.pending = nil
+	keys = d.mergePending(keys)
+	sent, ids, names := d.resolveKeys(keys)
+	if len(ids) == 0 {
+		return
 	}
+	ids, names = d.mergeUnconsumed(ids, names)
+	if err := d.writeDrop(ids, names); err != nil {
+		d.logf("drop error: %v", err)
+		d.pending = sent
+		d.logf("drop failed: %d checks pending retry", len(sent))
+	}
+}
+
+// mergePending folds d.pending in front of keys, deduping by key, and clears
+// the pending list.
+func (d *daemon) mergePending(keys []checkKey) []checkKey {
+	if len(d.pending) == 0 {
+		return keys
+	}
+	merged := append([]checkKey(nil), d.pending...)
+	seen := map[checkKey]bool{}
+	for _, k := range merged {
+		seen[k] = true
+	}
+	for _, k := range keys {
+		if !seen[k] {
+			merged = append(merged, k)
+		}
+	}
+	d.pending = nil
+	return merged
+}
+
+// resolveKeys resolves keys into the sent keys and their location ids/names,
+// logging and discarding keys that do not resolve.
+func (d *daemon) resolveKeys(keys []checkKey) (sent []checkKey, ids []int, names []string) {
 	res := resolverFor(d.game())
-	var sent []checkKey
-	var ids []int
-	var names []string
 	for _, k := range keys {
 		locName, ok := res.resolve(d, k)
 		if !ok {
@@ -180,14 +201,75 @@ func (d *daemon) sendDrop(keys []checkKey) {
 		ids = append(ids, id)
 		names = append(names, locName)
 	}
-	if len(ids) == 0 {
-		return
+	return sent, ids, names
+}
+
+// mergeUnconsumed merges an unconsumed checks.json in front of ids/names and
+// advances lastSeq past its seq; an unreadable or corrupt file is logged and
+// ignored so the new drop replaces it.
+func (d *daemon) mergeUnconsumed(ids []int, names []string) ([]int, []string) {
+	prev, present, err := d.readUnconsumedDrop()
+	if err != nil {
+		d.logf("drop error: reading unconsumed %s: %v", dropName, err)
+		return ids, names
 	}
-	if err := d.writeDrop(ids, names); err != nil {
-		d.logf("drop error: %v", err)
-		d.pending = sent
-		d.logf("drop failed: %d checks pending retry", len(sent))
+	if !present {
+		return ids, names
 	}
+	if prev.Seq > d.lastSeq {
+		d.lastSeq = prev.Seq
+	}
+	return mergeDrop(prev, ids, names)
+}
+
+// readUnconsumedDrop reads checks.json when the mod has not consumed it yet.
+// An absent file reports present=false; an unreadable or malformed one reports
+// an error so the caller can log it and replace it.
+func (d *daemon) readUnconsumedDrop() (dropPayload, bool, error) {
+	path := filepath.Join(d.dropDir, dropName)
+	b, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return dropPayload{}, false, nil
+	}
+	if err != nil {
+		return dropPayload{}, false, err
+	}
+	var p dropPayload
+	if err := json.Unmarshal(b, &p); err != nil {
+		return dropPayload{}, false, err
+	}
+	return p, true, nil
+}
+
+// mergeDrop folds an unconsumed drop's entries in front of the new ones,
+// deduping by check id while preserving first-seen order.
+func mergeDrop(prev dropPayload, ids []int, names []string) ([]int, []string) {
+	mergedIDs := make([]int, 0, len(prev.Checks)+len(ids))
+	mergedNames := make([]string, 0, len(prev.Checks)+len(ids))
+	seen := map[int]bool{}
+	add := func(id int, name string) {
+		if seen[id] {
+			return
+		}
+		seen[id] = true
+		mergedIDs = append(mergedIDs, id)
+		mergedNames = append(mergedNames, name)
+	}
+	for i, id := range prev.Checks {
+		name := ""
+		if i < len(prev.Names) {
+			name = prev.Names[i]
+		}
+		add(id, name)
+	}
+	for i, id := range ids {
+		name := ""
+		if i < len(names) {
+			name = names[i]
+		}
+		add(id, name)
+	}
+	return mergedIDs, mergedNames
 }
 
 // writeDrop writes a drop payload atomically, via a temporary file followed by

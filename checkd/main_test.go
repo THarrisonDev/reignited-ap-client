@@ -8,8 +8,10 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -52,7 +54,8 @@ func stampSave(t *testing.T, path string, data []byte) {
 	}
 }
 
-func readDrop(t *testing.T, d *daemon) dropPayload {
+// readDropFile parses checks.json without consuming it.
+func readDropFile(t *testing.T, d *daemon) dropPayload {
 	t.Helper()
 	b, err := os.ReadFile(filepath.Join(d.dropDir, dropName))
 	if err != nil {
@@ -61,6 +64,16 @@ func readDrop(t *testing.T, d *daemon) dropPayload {
 	var p dropPayload
 	if err := json.Unmarshal(b, &p); err != nil {
 		t.Fatalf("parse drop: %v", err)
+	}
+	return p
+}
+
+// readDrop reads checks.json and removes it, the way the mod consumes a drop.
+func readDrop(t *testing.T, d *daemon) dropPayload {
+	t.Helper()
+	p := readDropFile(t, d)
+	if err := os.Remove(filepath.Join(d.dropDir, dropName)); err != nil {
+		t.Fatalf("consume drop: %v", err)
 	}
 	return p
 }
@@ -182,6 +195,139 @@ func requirePending(t *testing.T, d *daemon, drops, pending int, when string) {
 	}
 }
 
+// writeStampedSave writes data to path and pins its mtime to mtime.
+func writeStampedSave(t *testing.T, path string, data []byte, mtime time.Time) {
+	t.Helper()
+	if err := os.WriteFile(path, data, 0644); err != nil {
+		t.Fatalf("write %s: %v", path, err)
+	}
+	if err := os.Chtimes(path, mtime, mtime); err != nil {
+		t.Fatalf("chtimes %s: %v", path, err)
+	}
+}
+
+// TestDaemonRetriesSameMtimeAfterFailedScan: a save that fails to read at mtime
+// T must not latch that version — replacing it with a valid save stamped the
+// same mtime T drops its checks on the next poll.
+func TestDaemonRetriesSameMtimeAfterFailedScan(t *testing.T) {
+	d := testDaemonSession(t, true, "slot=0\ngame=0\ntoken=t1\n")
+	path := filepath.Join(d.saveDir, "FalconSave.99.sav")
+	mtime := time.Unix(1700000000, 0)
+	writeStampedSave(t, path, []byte("GVAS levelObjectMap only one"), mtime)
+	d.pollOnce()
+	if d.drops != 0 {
+		t.Fatalf("broken save must drop nothing, drops=%d", d.drops)
+	}
+	if d.lastPath != "" {
+		t.Fatalf("failed read must not latch lastPath, got %q", d.lastPath)
+	}
+
+	writeStampedSave(t, path, loadSave(t, "snapshot1"), mtime)
+	d.pollOnce()
+	expectDrop(t, readDrop(t, d), map[string]int{
+		"Spyro 1: Artisans: Free Nestor": 100000,
+	})
+	if d.lastPath != path || d.lastMtime != mtime.UnixNano() {
+		t.Fatalf("successful scan must latch %s@%d, got %s@%d", path, mtime.UnixNano(), d.lastPath, d.lastMtime)
+	}
+}
+
+// expectDropNames asserts a drop's ids and names line up with want, in order.
+func expectDropNames(t *testing.T, p dropPayload, want ...string) {
+	t.Helper()
+	if len(p.Checks) != len(want) || len(p.Names) != len(want) {
+		t.Fatalf("drop %+v, want %d checks %v", p, len(want), want)
+	}
+	for i, name := range want {
+		if p.Names[i] != name {
+			t.Fatalf("drop name[%d] = %q, want %q", i, p.Names[i], name)
+		}
+	}
+}
+
+// TestDaemonMergesUnconsumedDrop: a checks.json the mod has not consumed is
+// merged into the next drop (existing entries first, deduped by id, seq
+// greater than both).
+func TestDaemonMergesUnconsumedDrop(t *testing.T) {
+	d := testDaemonSession(t, false, "slot=0\ngame=0\ntoken=t1\n")
+	d.sendDrop([]checkKey{
+		{KindDragon, "Artisans", "Nestor"},
+		{KindDragon, "Artisans", "Tomas"},
+	})
+	first := readDropFile(t, d)
+	if first.Seq != 1 || len(first.Checks) != 2 {
+		t.Fatalf("first drop = %+v, want seq 1 with 2 checks", first)
+	}
+
+	d.sendDrop([]checkKey{
+		{KindDragon, "Artisans", "Tomas"},
+		{KindDragon, "Stone Hill", "Astor"},
+	})
+	merged := readDropFile(t, d)
+	if merged.Seq <= first.Seq || d.lastSeq != merged.Seq {
+		t.Fatalf("merged seq = %d (lastSeq %d), want > %d", merged.Seq, d.lastSeq, first.Seq)
+	}
+	expectDropNames(t, merged,
+		"Spyro 1: Artisans: Free Nestor",
+		"Spyro 1: Artisans: Free Tomas",
+		"Spyro 1: Stone Hill: Free Astor",
+	)
+}
+
+// TestDaemonDropAfterConsumeIsOnlyNew: once the mod removes checks.json, the
+// next drop carries only the new checks at the next seq.
+func TestDaemonDropAfterConsumeIsOnlyNew(t *testing.T) {
+	d := testDaemonSession(t, false, "slot=0\ngame=0\ntoken=t1\n")
+	d.sendDrop([]checkKey{{KindDragon, "Artisans", "Nestor"}})
+	first := readDrop(t, d)
+
+	d.sendDrop([]checkKey{{KindDragon, "Stone Hill", "Gildas"}})
+	only := readDrop(t, d)
+	expectDropNames(t, only, "Spyro 1: Stone Hill: Free Gildas")
+	if only.Seq != first.Seq+1 {
+		t.Fatalf("post-consume drop = %+v, want seq %d", only, first.Seq+1)
+	}
+}
+
+// TestDaemonReplacesCorruptDrop: an unparseable checks.json cannot block a new
+// drop; the new drop replaces it.
+func TestDaemonReplacesCorruptDrop(t *testing.T) {
+	d := testDaemonSession(t, false, "slot=0\ngame=0\ntoken=t1\n")
+	if err := os.WriteFile(filepath.Join(d.dropDir, dropName), []byte("{not json"), 0644); err != nil {
+		t.Fatalf("write corrupt drop: %v", err)
+	}
+	d.sendDrop([]checkKey{{KindDragon, "Artisans", "Delbin"}})
+	recovered := readDrop(t, d)
+	expectDropNames(t, recovered, "Spyro 1: Artisans: Free Delbin")
+	if recovered.Seq != 1 {
+		t.Fatalf("corrupt drop must be replaced at seq 1, got %+v", recovered)
+	}
+}
+
+// TestDaemonTransientLogsOncePerVersion: polling an unchanged save that takes
+// the transient-skip path logs the skip once, not every poll.
+func TestDaemonTransientLogsOncePerVersion(t *testing.T) {
+	nameToID, eggCatalog, levelGems, err := embeddedLocations()
+	if err != nil {
+		t.Fatalf("load locations.json: %v", err)
+	}
+	var logs []string
+	d := newDaemon(nameToID, eggCatalog, levelGems, func(format string, args ...any) {
+		logs = append(logs, fmt.Sprintf(format, args...))
+	})
+	d.dropDir = t.TempDir()
+	d.saveDir = t.TempDir()
+	d.backfill = true
+	writeSession(t, d, "slot=1\ngame=2\ntoken=s3empty\n")
+	writeSaveBytes(t, d, "FalconSave.0.sav", loadMixedSave(t))
+	d.pollOnce()
+	d.pollOnce()
+	d.pollOnce()
+	if got := strings.Count(strings.Join(logs, "\n"), "transient, skipping"); got != 1 {
+		t.Fatalf("stuck transient save logged %d times, want 1: %v", got, logs)
+	}
+}
+
 // TestDaemonAbilityFlipDrop drives the real pollOnce path: mixed_s1_s2 has a
 // Spyro 2 playthrough in slot 1 (entry 4, game 1) with no abilities owned.
 // Flipping the game-1 entry's EIT_Swimming collected byte to 1 must drop
@@ -288,11 +434,12 @@ func collectedEggOff(t *testing.T, data []byte) int {
 // eggs and returns the record the mutation de-collected.
 func eggBaselineTarget(t *testing.T, d *daemon, decoll []byte) Dragon {
 	t.Helper()
-	if n := countIDs(readDrop(t, d).Names, eggLocationIDs()); n != 149 {
+	drop := readDrop(t, d)
+	if n := countIDs(drop.Names, eggLocationIDs()); n != 149 {
 		t.Fatalf("baseline must backfill 149 collected eggs, got %d", n)
 	}
 	target := firstUncollectedEgg(t, decoll)
-	if nameSet(readDrop(t, d).Names)["Spyro 3: "+target.Region+": "+target.Name] {
+	if nameSet(drop.Names)["Spyro 3: "+target.Region+": "+target.Name] {
 		t.Fatalf("uncollected egg %v must not backfill", target)
 	}
 	return target
